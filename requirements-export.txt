@@ -1,0 +1,4 @@
+# ONNX書き出し・量子化用（実測: rfdetr 1.13.1 / onnx 1.23.2）
+-r requirements.txt
+rfdetr[onnx]>=1.13,<2
+onnx>=1.16,<2

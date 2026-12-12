@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+inbox/*
+!inbox/.gitkeep
+models/
+*.onnx
+*.pth
+*.pt
+result*.json
+frame*.json
+tests/sample.jpg
+tmp/
