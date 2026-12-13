@@ -102,6 +102,24 @@ venv\Scripts\python get.py --timeout 800 --out result.json
 
 HALCON の `system_call` は標準出力を捕まえられないため、結果は `--out` でファイルへ書く形にしています。
 
+## ネイティブ get（`native/`）
+
+`get.py` と同一の引数仕様・終了コードの C++ 版です（単一ファイル、外部ライブラリなし、POSIX / Winsock 両対応）。Python 起動コストが消えるため、本番ではこちらを推奨します。
+
+Windows（Developer Command Prompt for VS から）:
+
+```
+native\build_get.bat
+```
+
+`native\get.exe` が生成されます。使い方は `get.py` と同じです。
+
+```
+native\get.exe frame001.jpg --timeout 800 --out frame001.json
+```
+
+非ASCIIのファイル名は Windows のコードページ依存になるため、ASCII 名前提で使うのが安全です。
+
 ## プロトコルと終了コード
 
 サーバーとは localhost TCP の JSON Lines で通信します（既定ポート8765）。
@@ -118,7 +136,7 @@ get の終了コード: 0=成功、2=タイムアウト、3=not_found／推論�
 
 - 推論: 約0.3〜0.8秒/枚（負荷状況で変動）。一回起動型はプロセス起動＋モデル読み込みだけで約1.3秒かかり、総時間は中央値2.27秒でした。常駐化の効果はここにあります。
 - TCP往復: 1ms未満。プロトコル自体は無視できます。
-- `get.py` の Python 起動込み往復: 約43〜72ms。GPU推論が10ms級になると get の起動が支配項になるため、本番の get は C#/C++ 等のネイティブexe化を推奨します。
+- `get.py` の Python 起動込み ping 往復: 中央値44.7ms（50回）。ネイティブ版（`native/get.cpp`）は中央値2.6msで約17倍速く、100ms予算のうち get 側は数msに収まります。GPU推論が10ms級になると Python 起動が支配項になるため、本番はネイティブ版を使ってください。
 - 前処理（JPEGデコード＋リサイズ＋正規化）: 37〜162ms。画像形式と解像度の選定で効きます。
 
 ## ツール
@@ -145,7 +163,7 @@ python tests/test_resident.py
 ## 未検証事項
 
 - GPU（ONNX Runtime CUDA EP / TensorRT）での実測
-- Windows実機での速度と常駐運用（自動起動・監視・ログ）
+- Windows実機での速度と常駐運用（自動起動・監視・ログ）。ネイティブ get の MSVC ビルド（`native/build_get.bat`）と実機速度も未検証です（Linux ではコンパイルと全経路の動作確認済み）
 - HALCON `system_call` 経由のオーバーヘッド
 - BMP/PNG入力時の前処理時間
 - 投入が推論を上回る場合のキュー破棄方針（現状はFIFOで溜まります）
