@@ -26,6 +26,20 @@
 
 どちらも結果が出るまでブロックして待ちます（タイムアウト付き）。タイムアウト時は結果を消費しません。
 
+### 処理後ファイルの扱い
+
+処理が終わった画像ファイルは、画像フォルダ（inbox）の中の `done/`（推論エラー時は `error/`）へ移動します。inbox 直下に残し続けると監視（ポーリング）が重くなり、サーバー再起動時に残っていた全ファイルが再処理されてしまうためです。結果JSONの `stored_path` に移動先パスが入ります。`done/` に同名ファイルがある場合は `frame001_1.jpg` のように連番サフィックスを付けて上書きしません。移動先は `--done-dir` / `--error-dir` で変更できます。
+
+移動後の保持は `--done-policy` の3設定から選びます。
+
+- `--done-policy max`（既定）: `done/` へ移動し、最新 `--done-max` 件（既定1000）だけ残して、古いものから削除します。`error/` も同じ上限で整理されます。起動時にも上限超過分を整理します。
+- `--done-policy keep`: `done/` へ移動して全部残します。掃除は運用側で行ってください。
+- `--done-policy delete`: 移動せず、処理後すぐに削除します（`stored_path` は null）。ただしエラー画像はデバッグ証跡として、delete でも `error/` へ移動して残します。
+
+処理中に同名ファイルが再投入された場合は、新しい版を誤って移動しないよう署名照合で保護し、新しい版は通常どおり再検出されます。
+
+起動時に inbox 直下に残っているファイルは、未処理として処理します（クラッシュ復旧のため）。旧バージョンで inbox に処理済みファイルが溜まっている場合は、起動前に退避してください。そのまま起動すると全件再処理されます。
+
 ## クイックスタート
 
 ### 1. 環境構築
@@ -59,7 +73,7 @@ venv\Scripts\python tools\export_onnx.py
 venv\Scripts\python server.py
 ```
 
-`READY` と表示されれば受付開始です。主なオプション: `--inbox DIR`（既定 `./inbox`）、`--port 8765`、`--model PATH`、`--threshold 0.5`、`--threads 2`、`--ttl 600`、`--max-results 1000`、`--poll-ms 5`。
+`READY` と表示されれば受付開始です。主なオプション: `--inbox DIR`（既定 `./inbox`）、`--port 8765`、`--model PATH`、`--threshold 0.5`、`--threads 2`、`--ttl 600`、`--max-results 1000`、`--poll-ms 5`、`--done-policy keep|max|delete`（既定 `max`）、`--done-max 1000`、`--done-dir DIR`（既定 `inbox/done`）、`--error-dir DIR`（既定 `inbox/error`）。
 
 ### 4. 画像投入と結果取得
 
@@ -152,7 +166,7 @@ get の終了コード: 0=成功、2=タイムアウト、3=not_found／推論�
 python tests/test_resident.py
 ```
 
-モデルとサンプル画像はリポジトリに含めていないため、環境変数 `DROPANDDETECT_MODEL` / `DROPANDDETECT_SAMPLE` で差し替えてください（既定は `models/rfdetr-nano.onnx` と `tests/sample.jpg`）。サンプルはバスと歩行者が写り、閾値0.5で5件検出される画像を想定しています。処理順消費、ファイル名指定での飛ばし、冪等再取得、ブロック待ち、並行get、not_found、ping/status を検証します。
+モデルとサンプル画像はリポジトリに含めていないため、環境変数 `DROPANDDETECT_MODEL` / `DROPANDDETECT_SAMPLE` で差し替えてください（既定は `models/rfdetr-nano.onnx` と `tests/sample.jpg`）。サンプルはバスと歩行者が写り、閾値0.5で5件検出される画像を想定しています。処理順消費、ファイル名指定での飛ばし、冪等再取得、ブロック待ち、並行get、処理後ファイルの移動（inbox内done/error、同名再投入、再起動で再処理されないこと、`--done-policy keep/max/delete`）、not_found、ping/status を検証します。
 
 ## ライセンス
 

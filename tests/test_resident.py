@@ -8,8 +8,10 @@ tests/sample.jpg。どちらもリポジトリには含めない）。
 サーバー起動 -> READY待ち -> sample.jpg を一時名でコピーして本名へ
 リネーム -> 直後に get -> 結果確認、を2枚分。加えて複数ファイル対応
 （引数なし get の処理順消費、ファイル名指定での飛ばし・冪等再取得、
-結果なし状態でのブロック待ち、並行引数なし get）、not_found、
-ping/status、get クライアント起動＋往復オーバーヘッドを計測する。
+結果なし状態でのブロック待ち、並行引数なし get）、処理後ファイルの
+移動（inbox内done/error、同名再投入、再起動で再処理されないこと、
+--done-policy keep/max/delete）、not_found、ping/status、get クライアント
+起動＋往復オーバーヘッドを計測する。
 終了時にサーバーを確実に停止する。失敗時は非ゼロ終了。
 """
 import json
@@ -101,6 +103,13 @@ def main():
             classes = sorted(d["class_name"] for d in dets)
             tm = result["timing"]
             check(result["status"] == "done", f"{name} status=done")
+            # 処理後ファイルは inbox から done へ移動済みのはず
+            check(not os.path.exists(os.path.join(inbox, name)),
+                  f"{name} inboxから消えている")
+            check(result["stored_path"] == os.path.join(
+                inbox, "done", name)
+                and os.path.exists(result["stored_path"]),
+                f"{name} doneへ移動 stored_path={result['stored_path']}")
             check(len(dets) == 5 and classes.count("bus") == 1
                   and classes.count("person") == 4,
                   f"{name} 検出5件 bus1+person4 (got {classes})")
@@ -135,8 +144,11 @@ def main():
         proc, _ = run_get(port, "status")
         st = json.loads(proc.stdout)
         check(proc.returncode == 0 and st["processed"] == 2
-              and st["stored_results"] == 2 and st["unretrieved"] == 0,
-              f"status processed=2 unretrieved=0 ({st})")
+              and st["stored_results"] == 2 and st["unretrieved"] == 0
+              and st["done_policy"] == "max" and st["done_max"] == 1000
+              and st["done_dir"] == os.path.join(inbox, "done")
+              and st["error_dir"] == os.path.join(inbox, "error"),
+              f"status processed=2 unretrieved=0 done_policy=max ({st})")
         print(f"status: {st}")
 
         # ---- 複数ファイル対応（引数なし get = 処理順消費）----
@@ -258,6 +270,45 @@ def main():
         print(f"(5) 並行 get: {names}（重複なし）")
         summary["concurrent_get"] = names
 
+        # ---- 処理後ファイルの扱い（既定 max、移動先は inbox の中）----
+        # (6) 破損画像は error へ移動し、inbox に残らない
+        broken_tmp = os.path.join(inbox, "broken.jpg.tmp")
+        with open(broken_tmp, "wb") as f:
+            f.write(b"this is not a jpeg")
+        os.rename(broken_tmp, os.path.join(inbox, "broken.jpg"))
+        proc, _ = run_get(port, "broken.jpg", "--timeout", "10000")
+        resp = json.loads(proc.stdout)
+        check(proc.returncode == 3 and resp["status"] == "error",
+              f"破損画像は error/3 (got {proc.returncode} {resp['status']})")
+        check(not os.path.exists(os.path.join(inbox, "broken.jpg"))
+              and resp["stored_path"] == os.path.join(
+                  inbox, "error", "broken.jpg")
+              and os.path.exists(resp["stored_path"]),
+              f"破損画像が error へ移動 ({resp['stored_path']})")
+        print("(6) 破損画像: error へ移動、inboxに残らない")
+        summary["broken_stored_path"] = resp["stored_path"]
+
+        # (7) 同名再投入は再検出され、done の同名衝突はサフィックスで回避
+        drop("frame001.jpg")
+        proc, _ = run_get(port, "frame001.jpg", "--timeout", "10000")
+        resp = json.loads(proc.stdout)
+        processed += 1
+        check(proc.returncode == 0 and resp["status"] == "done"
+              and len(resp["detections"]) == 5,
+              "同名再投入が再検出される")
+        check(resp["stored_path"] == os.path.join(
+            inbox, "done", "frame001_1.jpg")
+            and os.path.exists(os.path.join(inbox, "done", "frame001.jpg"))
+            and os.path.exists(resp["stored_path"]),
+            f"done同名衝突は _1 サフィックス ({resp['stored_path']})")
+        # ここまでで inbox に対象ファイルが残っていないこと
+        leftovers = [n for n in os.listdir(inbox)
+                     if os.path.splitext(n)[1].lower()
+                     in (".bmp", ".jpg", ".jpeg", ".png")]
+        check(leftovers == [], f"inboxに対象ファイルが残らない {leftovers}")
+        print("(7) 同名再投入: 再検出され inbox/done/frame001_1.jpg へ移動")
+        summary["redrop_stored_path"] = resp["stored_path"]
+
         st = raw_status()
         check(st["processed"] == processed and st["unretrieved"] == 0
               and st["waiting"] == 0, f"最終 status ({st})")
@@ -293,6 +344,147 @@ def main():
         proc, _ = run_get(free_port(), "ping")
         check(proc.returncode == 4,
               f"接続失敗 終了コード4 (got {proc.returncode})")
+
+        # ---- 再起動・--done-policy keep/max/delete ----
+        def start_server(srv_inbox, srv_port, extra=()):
+            proc = subprocess.Popen(
+                [PY, os.path.join(ROOT, "server.py"), "--inbox", srv_inbox,
+                 "--port", str(srv_port), "--model", MODEL, *extra],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ready = {}
+
+            def read_ready2():
+                for line in proc.stdout:
+                    print(f"  [server] {line.rstrip()}")
+                    if line.startswith("READY"):
+                        ready["ok"] = True
+                        return
+            th2 = threading.Thread(target=read_ready2, daemon=True)
+            th2.start()
+            th2.join(timeout=30)
+            check(ready.get("ok", False), "追加サーバー READY")
+            return proc
+
+        def stop_server(proc):
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        # (8) 再起動しても done 済みは再処理されない（inbox 直下が空のため。
+        #     inbox/done 内のファイルも監視対象にならない）
+        stop_server(server)
+        port = free_port()
+        server = start_server(inbox, port)
+        st = raw_status()
+        check(st["processed"] == 0 and st["unretrieved"] == 0
+              and st["stored_results"] == 0,
+              f"再起動直後は未処理なし ({st})")
+        proc, ms, resp = get_next(timeout_ms=300)
+        check(proc.returncode == 2 and resp["status"] == "timeout",
+              "再起動後に古い結果が返らない")
+        print("(8) 再起動: done済みは再処理されず、未取得キューも空")
+        summary["restart_processed"] = st["processed"]
+        stop_server(server)
+
+        # (9) --done-policy keep / max / delete
+        def policy_server(mode, extra=()):
+            wd = tempfile.mkdtemp(prefix=f"dropanddetect_{mode}_")
+            ib = os.path.join(wd, "inbox")
+            os.makedirs(ib)
+            prt = free_port()
+            srv = start_server(ib, prt,
+                               extra=("--done-policy", mode, *extra))
+            return wd, ib, prt, srv
+
+        def drop_to(ib, name, broken=False):
+            tmp = os.path.join(ib, name + ".tmp")
+            if broken:
+                with open(tmp, "wb") as f:
+                    f.write(b"this is not a jpeg")
+            else:
+                shutil.copyfile(SAMPLE, tmp)
+            os.rename(tmp, os.path.join(ib, name))
+
+        # keep: done へ移動して全部残る
+        wd, ib, prt, srv = policy_server("keep")
+        try:
+            for nm in ("keep001.jpg", "keep002.jpg"):
+                drop_to(ib, nm)
+                proc, _ = run_get(prt, nm, "--timeout", "10000")
+                resp = json.loads(proc.stdout)
+                check(proc.returncode == 0 and resp["status"] == "done"
+                      and resp["stored_path"] == os.path.join(
+                          ib, "done", nm),
+                      f"keep: {nm} が inbox/done へ移動")
+            check(sorted(os.listdir(os.path.join(ib, "done")))
+                  == ["keep001.jpg", "keep002.jpg"],
+                  "keep: doneに全部残る")
+            print("(9a) --done-policy keep: doneに全部残る")
+            summary["done_policy_keep"] = sorted(
+                os.listdir(os.path.join(ib, "done")))
+        finally:
+            stop_server(srv)
+            shutil.rmtree(wd, ignore_errors=True)
+
+        # max=3: 4件処理すると最新3件だけ残り、最古が消える（errorも同様）
+        wd, ib, prt, srv = policy_server("max", extra=("--done-max", "3"))
+        try:
+            names = [f"max{i:03d}.jpg" for i in range(1, 5)]
+            for nm in names:
+                drop_to(ib, nm)
+                proc, _ = run_get(prt, nm, "--timeout", "10000")
+                resp = json.loads(proc.stdout)
+                check(proc.returncode == 0 and resp["status"] == "done",
+                      f"max: {nm} 検出done")
+            done_list = sorted(os.listdir(os.path.join(ib, "done")))
+            check(done_list == names[1:],
+                  f"max=3: 最新3件だけ残る {done_list} == {names[1:]}")
+            broken_names = [f"bad{i:03d}.jpg" for i in range(1, 5)]
+            for nm in broken_names:
+                drop_to(ib, nm, broken=True)
+                proc, _ = run_get(prt, nm, "--timeout", "10000")
+                resp = json.loads(proc.stdout)
+                check(proc.returncode == 3 and resp["status"] == "error",
+                      f"max: {nm} error")
+            error_list = sorted(os.listdir(os.path.join(ib, "error")))
+            check(error_list == broken_names[1:],
+                  f"max=3: errorも最新3件だけ残る {error_list}")
+            print("(9b) --done-policy max --done-max 3: done/errorとも最新3件")
+            summary["done_policy_max"] = {"done": done_list,
+                                          "error": error_list}
+        finally:
+            stop_server(srv)
+            shutil.rmtree(wd, ignore_errors=True)
+
+        # delete: 成功ファイルは inbox にも done にも残らない。
+        # エラー画像は証跡として error に残る
+        wd, ib, prt, srv = policy_server("delete")
+        try:
+            drop_to(ib, "del001.jpg")
+            proc, _ = run_get(prt, "del001.jpg", "--timeout", "10000")
+            resp = json.loads(proc.stdout)
+            check(proc.returncode == 0 and resp["status"] == "done"
+                  and resp["stored_path"] is None
+                  and not os.path.exists(os.path.join(ib, "del001.jpg"))
+                  and not os.path.exists(os.path.join(
+                      ib, "done", "del001.jpg")),
+                  "delete: 成功ファイルはどこにも残らない")
+            drop_to(ib, "delbad.jpg", broken=True)
+            proc, _ = run_get(prt, "delbad.jpg", "--timeout", "10000")
+            resp = json.loads(proc.stdout)
+            check(proc.returncode == 3 and resp["status"] == "error"
+                  and resp["stored_path"] == os.path.join(
+                      ib, "error", "delbad.jpg")
+                  and os.path.exists(resp["stored_path"]),
+                  "delete: エラー画像はerrorに残る")
+            print("(9c) --done-policy delete: 成功は即削除、エラーはerrorに残る")
+            summary["done_policy_delete"] = resp["stored_path"]
+        finally:
+            stop_server(srv)
+            shutil.rmtree(wd, ignore_errors=True)
 
         print("\nSUMMARY " + json.dumps(summary, ensure_ascii=False))
         print("ALL TESTS PASSED")

@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 inbox/*
 !inbox/.gitkeep
+done/
+error/
 models/
 *.onnx
 *.pth
